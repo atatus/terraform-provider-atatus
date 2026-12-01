@@ -172,6 +172,10 @@ When specifying testing locations in the `locations` attribute of any synthetic 
 
   **Note:** Only applicable when `run_type` is `"parallel"`. Configuring `min_location_failed` when `run_type = "sequential"` is not allowed and produces a validation error.
 
-- **`emails`** - (List of Strings) List of notification email addresses to alert when the check fails. Emails are automatically mapped to configured Atatus notification channels.
+- **`emails`** - (List of Strings) List of notification email addresses to alert when the check fails. Emails are automatically mapped to configured Atatus email notification channels.
 
-- **`channel_ids`** - (List of Strings) List of specific Atatus notification channel IDs (e.g. Slack, PagerDuty, Webhook channels).
+- **`slack`** - (List of Strings) List of Slack channel names to alert when the check fails (e.g., `["critical-devops"]`). Auto-mapped to configured Atatus Slack notification channels.
+
+- **`notification_channels`** - (List of Strings) List of email addresses or Slack channel names to alert when the check fails (e.g., `["devops@example.com", "critical-devops"]`). Auto-mapped to configured Atatus email and Slack notification channels.
+
+- **`channel_ids`** - (List of Strings) List of specific Atatus notification channel IDs (e.g. PagerDuty, Webhook, or Slack channels by ID).

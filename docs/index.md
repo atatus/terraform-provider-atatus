@@ -57,3 +57,4 @@ provider "atatus" {
 
 - `account_id` (String) Your Atatus Account ID (e.g., `1234567890abcdef12345678`). Optional for v2 API.
 - `auth_type` (String) Authentication type: `'header'` (default) or `'cookie'`.
+- `base_url` (String) Optional base URL for Atatus API requests (default: `'https://www.atatus.com'`).

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -20,12 +21,14 @@ type AtatusConfig struct {
 	ApiKey    string
 	AccountID string
 	AuthType  string
+	BaseURL   string
 }
 
 type AtatusProviderModel struct {
 	ApiKey    types.String `tfsdk:"api_key"`
 	AccountID types.String `tfsdk:"account_id"`
 	AuthType  types.String `tfsdk:"auth_type"`
+	BaseURL   types.String `tfsdk:"base_url"`
 }
 
 func New(version string) func() provider.Provider {
@@ -56,6 +59,10 @@ func (p *AtatusProvider) Schema(ctx context.Context, req provider.SchemaRequest,
 				Description: "Authentication type: 'header' (default) or 'cookie'.",
 				Optional:    true,
 			},
+			"base_url": schema.StringAttribute{
+				Description: "Optional base URL for Atatus API requests (default: 'https://www.atatus.com').",
+				Optional:    true,
+			},
 		},
 	}
 }
@@ -68,19 +75,25 @@ func (p *AtatusProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	}
 
 	authType := "header"
-	if !data.AuthType.IsNull() {
+	if !data.AuthType.IsNull() && !data.AuthType.IsUnknown() {
 		authType = data.AuthType.ValueString()
 	}
 
 	accountID := ""
-	if !data.AccountID.IsNull() {
+	if !data.AccountID.IsNull() && !data.AccountID.IsUnknown() {
 		accountID = data.AccountID.ValueString()
+	}
+
+	baseURL := "https://www.atatus.com"
+	if !data.BaseURL.IsNull() && !data.BaseURL.IsUnknown() && strings.TrimSpace(data.BaseURL.ValueString()) != "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(data.BaseURL.ValueString()), "/")
 	}
 
 	cfg := &AtatusConfig{
 		ApiKey:    data.ApiKey.ValueString(),
 		AccountID: accountID,
 		AuthType:  authType,
+		BaseURL:   baseURL,
 	}
 
 	resp.ResourceData = cfg

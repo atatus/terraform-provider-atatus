@@ -7,13 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
-	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
-	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -41,6 +38,7 @@ type ICMPCheckResource struct {
 	apiKey    string
 	accountID string
 	authType  string
+	baseURL   string
 }
 
 type ICMPCheckAssertionModel struct {
@@ -51,19 +49,21 @@ type ICMPCheckAssertionModel struct {
 }
 
 type ICMPCheckModel struct {
-	ID                types.String `tfsdk:"id"`
-	Name              types.String `tfsdk:"name"`
-	Host              types.String `tfsdk:"host"`
-	Packets           types.Int64  `tfsdk:"packets"`
-	Frequency         types.String `tfsdk:"frequency"`
-	Locations         types.List   `tfsdk:"locations"`
-	Tags              types.List   `tfsdk:"tags"`
-	RetryCount        types.Int64  `tfsdk:"retry_count"`
-	MinLocationFailed types.Int64  `tfsdk:"min_location_failed"`
-	RunType           types.String `tfsdk:"run_type"`
-	ChannelIDs        types.List   `tfsdk:"channel_ids"`
-	Emails            types.List   `tfsdk:"emails"`
-	Assertions        types.List   `tfsdk:"assertion"`
+	ID                   types.String `tfsdk:"id"`
+	Name                 types.String `tfsdk:"name"`
+	Host                 types.String `tfsdk:"host"`
+	Packets              types.Int64  `tfsdk:"packets"`
+	Frequency            types.String `tfsdk:"frequency"`
+	Locations            types.List   `tfsdk:"locations"`
+	Tags                 types.List   `tfsdk:"tags"`
+	RetryCount           types.Int64  `tfsdk:"retry_count"`
+	MinLocationFailed    types.Int64  `tfsdk:"min_location_failed"`
+	RunType              types.String `tfsdk:"run_type"`
+	ChannelIDs           types.List   `tfsdk:"channel_ids"`
+	Emails               types.List   `tfsdk:"emails"`
+	Slack                types.List   `tfsdk:"slack"`
+	NotificationChannels types.List   `tfsdk:"notification_channels"`
+	Assertions           types.List   `tfsdk:"assertion"`
 }
 
 type ICMPCheckPayload struct {
@@ -175,14 +175,19 @@ func (r *ICMPCheckResource) Schema(ctx context.Context, req resource.SchemaReque
 				Description: "List of email addresses to alert directly when the check fails (auto-mapped to existing Atatus email notification channels).",
 				ElementType: types.StringType,
 				Optional:    true,
-				Validators: []validator.List{
-					listvalidator.ValueStringsAre(
-						stringvalidator.RegexMatches(
-							regexp.MustCompile(`^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`),
-							"Must be a valid email format (e.g. user@example.com)",
-						),
-					),
-				},
+				Validators:  emailListValidators(),
+			},
+			"slack": schema.ListAttribute{
+				Description: "List of Slack channel names to alert when the check fails (auto-mapped to existing Atatus Slack notification channels).",
+				ElementType: types.StringType,
+				Optional:    true,
+				Validators:  slackChannelListValidators(),
+			},
+			"notification_channels": schema.ListAttribute{
+				Description: "List of email addresses or Slack channel names to alert when the check fails (auto-mapped to existing Atatus email and Slack notification channels).",
+				ElementType: types.StringType,
+				Optional:    true,
+				Validators:  notificationChannelListValidators(),
 			},
 			"locations": schema.ListAttribute{
 				Description: "List of location region codes (default: [\"US_NEW_YORK\"]).",
@@ -239,6 +244,7 @@ func (r *ICMPCheckResource) Configure(ctx context.Context, req resource.Configur
 	r.apiKey = cfg.ApiKey
 	r.accountID = cfg.AccountID
 	r.authType = cfg.AuthType
+	r.baseURL = cfg.BaseURL
 }
 
 func (r *ICMPCheckResource) setHeaders(req *http.Request) {
@@ -293,47 +299,6 @@ func (r *ICMPCheckResource) getTags(ctx context.Context, tagsList types.List) ([
 	return tags, diags
 }
 
-func (r *ICMPCheckResource) getChannelIDs(ctx context.Context, channelIDsList types.List) ([]string, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	channels := []string{}
-
-	if !channelIDsList.IsNull() && !channelIDsList.IsUnknown() {
-		var elements []types.String
-		diags.Append(channelIDsList.ElementsAs(ctx, &elements, false)...)
-		if diags.HasError() {
-			return channels, diags
-		}
-
-		if len(elements) > 0 {
-			channels = make([]string, 0, len(elements))
-			for _, el := range elements {
-				channels = append(channels, el.ValueString())
-			}
-		}
-	}
-	return channels, diags
-}
-
-func (r *ICMPCheckResource) getEmails(ctx context.Context, emailsList types.List) ([]string, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	var emails []string
-
-	if !emailsList.IsNull() && !emailsList.IsUnknown() {
-		var elements []types.String
-		diags.Append(emailsList.ElementsAs(ctx, &elements, false)...)
-		if diags.HasError() {
-			return emails, diags
-		}
-
-		for _, el := range elements {
-			if !el.IsNull() && !el.IsUnknown() && el.ValueString() != "" {
-				emails = append(emails, el.ValueString())
-			}
-		}
-	}
-	return emails, diags
-}
-
 func (r *ICMPCheckResource) getAssertions(ctx context.Context, assertionsList types.List) ([]ICMPCheckAssertionModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	var assertions []ICMPCheckAssertionModel
@@ -348,115 +313,7 @@ func (r *ICMPCheckResource) getAssertions(ctx context.Context, assertionsList ty
 }
 
 func (r *ICMPCheckResource) fetchNotificationChannels(ctx context.Context) ([]NotificationChannel, error) {
-	if r.client == nil || r.apiKey == "" {
-		return nil, fmt.Errorf("provider client is not configured")
-	}
-
-	apiURL := "https://www.atatus.com/v2/channels"
-	httpReq, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	r.setHeaders(httpReq)
-
-	httpResp, err := r.client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query notification channels: %w", err)
-	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		respBytes, _ := io.ReadAll(httpResp.Body)
-		return nil, fmt.Errorf("channels API error HTTP %d: %s", httpResp.StatusCode, string(respBytes))
-	}
-
-	var channelList []NotificationChannel
-	if err := json.NewDecoder(httpResp.Body).Decode(&channelList); err != nil {
-		return nil, fmt.Errorf("failed to decode channels response: %w", err)
-	}
-
-	return channelList, nil
-}
-
-func (r *ICMPCheckResource) resolveEmailsToChannelIDs(ctx context.Context, emails []string) ([]string, error) {
-	if len(emails) == 0 {
-		return nil, nil
-	}
-
-	channels, err := r.fetchNotificationChannels(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	emailToID := make(map[string]string)
-	var availableEmails []string
-	for _, ch := range channels {
-		if strings.EqualFold(ch.Type, "EMAIL") {
-			rec := ch.Settings.Recipient
-			if rec == "" {
-				rec = ch.Name
-			}
-			if rec != "" {
-				emailToID[strings.ToLower(strings.TrimSpace(rec))] = ch.ID
-				availableEmails = append(availableEmails, rec)
-			}
-		}
-	}
-
-	var resolvedIDs []string
-	for _, email := range emails {
-		clean := strings.ToLower(strings.TrimSpace(email))
-		if id, ok := emailToID[clean]; ok {
-			resolvedIDs = append(resolvedIDs, id)
-		} else {
-			if len(availableEmails) > 0 {
-				return nil, fmt.Errorf("no email notification channel found for '%s' in Atatus account. Please create this notification channel in Atatus first. Available email channels in account: [%s]", email, strings.Join(availableEmails, ", "))
-			}
-			return nil, fmt.Errorf("no email notification channel found for '%s' in Atatus account. Please create this notification channel in Atatus first", email)
-		}
-	}
-
-	return resolvedIDs, nil
-}
-
-func (r *ICMPCheckResource) resolveChannelIDsToEmails(ctx context.Context, channelIDs []string) ([]string, []string, error) {
-	if len(channelIDs) == 0 {
-		return nil, nil, nil
-	}
-
-	channels, err := r.fetchNotificationChannels(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	idToChannel := make(map[string]NotificationChannel)
-	for _, ch := range channels {
-		idToChannel[ch.ID] = ch
-	}
-
-	var emails []string
-	var nonEmailChannelIDs []string
-
-	for _, id := range channelIDs {
-		if ch, ok := idToChannel[id]; ok {
-			if strings.EqualFold(ch.Type, "EMAIL") {
-				rec := ch.Settings.Recipient
-				if rec == "" {
-					rec = ch.Name
-				}
-				if rec != "" {
-					emails = append(emails, rec)
-				}
-			} else {
-				nonEmailChannelIDs = append(nonEmailChannelIDs, id)
-			}
-		} else {
-			nonEmailChannelIDs = append(nonEmailChannelIDs, id)
-		}
-	}
-
-	return emails, nonEmailChannelIDs, nil
+	return fetchNotificationChannelsFromAPI(ctx, r.client, r.baseURL, r.authType, r.apiKey)
 }
 
 func normalizeICMPOperator(op string) string {
@@ -592,14 +449,9 @@ func (r *ICMPCheckResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		}
 	}
 
-	emailsSlice, emailDiags := r.getEmails(ctx, plan.Emails)
-	resp.Diagnostics.Append(emailDiags...)
-	if !resp.Diagnostics.HasError() && len(emailsSlice) > 0 {
-		_, err := r.resolveEmailsToChannelIDs(ctx, emailsSlice)
-		if err != nil {
-			resp.Diagnostics.AddError("Invalid Email Notification Channel", err.Error())
-			return
-		}
+	resp.Diagnostics.Append(validateNotificationInputs(ctx, r.fetchNotificationChannels, plan.Emails, plan.Slack, plan.NotificationChannels)...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	assertions, aDiags := r.getAssertions(ctx, plan.Assertions)
@@ -713,11 +565,8 @@ func (r *ICMPCheckResource) Create(ctx context.Context, req resource.CreateReque
 	tags, tagDiags := r.getTags(ctx, plan.Tags)
 	resp.Diagnostics.Append(tagDiags...)
 
-	channelSlice, channelDiags := r.getChannelIDs(ctx, plan.ChannelIDs)
-	resp.Diagnostics.Append(channelDiags...)
-
-	emailsSlice, emailDiags := r.getEmails(ctx, plan.Emails)
-	resp.Diagnostics.Append(emailDiags...)
+	notifLists, notifDiags := prepareNotificationLists(ctx, r.fetchNotificationChannels, plan.ChannelIDs, plan.Emails, plan.Slack, plan.NotificationChannels)
+	resp.Diagnostics.Append(notifDiags...)
 
 	assertions, aDiags := r.getAssertions(ctx, plan.Assertions)
 	resp.Diagnostics.Append(aDiags...)
@@ -726,19 +575,7 @@ func (r *ICMPCheckResource) Create(ctx context.Context, req resource.CreateReque
 		return
 	}
 
-	var apiChannelIDs []string
-	apiChannelIDs = append(apiChannelIDs, channelSlice...)
-
-	if len(emailsSlice) > 0 {
-		emailChannelIDs, err := r.resolveEmailsToChannelIDs(ctx, emailsSlice)
-		if err != nil {
-			resp.Diagnostics.AddError("Email Resolution Error", err.Error())
-			return
-		}
-		apiChannelIDs = append(apiChannelIDs, emailChannelIDs...)
-	}
-
-	allAPIChannelIDs := deduplicateStrings(apiChannelIDs)
+	allAPIChannelIDs := notifLists.AllAPIChannelIDs
 
 	retryCount := int64(0)
 	if !plan.RetryCount.IsNull() && !plan.RetryCount.IsUnknown() {
@@ -856,21 +693,7 @@ func (r *ICMPCheckResource) Create(ctx context.Context, req resource.CreateReque
 		plan.Tags = types.ListNull(types.StringType)
 	}
 
-	if len(channelSlice) > 0 {
-		chList, listDiags := types.ListValueFrom(ctx, types.StringType, channelSlice)
-		resp.Diagnostics.Append(listDiags...)
-		plan.ChannelIDs = chList
-	} else {
-		plan.ChannelIDs = types.ListNull(types.StringType)
-	}
-
-	if len(emailsSlice) > 0 {
-		emList, listDiags := types.ListValueFrom(ctx, types.StringType, emailsSlice)
-		resp.Diagnostics.Append(listDiags...)
-		plan.Emails = emList
-	} else {
-		plan.Emails = types.ListNull(types.StringType)
-	}
+	resp.Diagnostics.Append(applyNotificationLists(ctx, notifLists, &plan.ChannelIDs, &plan.Emails, &plan.Slack, &plan.NotificationChannels)...)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -988,23 +811,13 @@ func (r *ICMPCheckResource) Read(ctx context.Context, req resource.ReadRequest, 
 		state.Tags = types.ListNull(types.StringType)
 	}
 
-	emails, nonEmailChannels, err := r.resolveChannelIDsToEmails(ctx, atatusResp.ChannelIDs)
-	if err == nil {
-		if len(emails) > 0 {
-			emList, listDiags := types.ListValueFrom(ctx, types.StringType, emails)
-			resp.Diagnostics.Append(listDiags...)
-			state.Emails = emList
-		} else {
-			state.Emails = types.ListNull(types.StringType)
+	if len(atatusResp.ChannelIDs) > 0 {
+		readLists, err := resolveNotificationStateOnRead(ctx, r.fetchNotificationChannels, atatusResp.ChannelIDs, state.ChannelIDs, state.Emails, state.Slack, state.NotificationChannels)
+		if err == nil {
+			resp.Diagnostics.Append(applyNotificationLists(ctx, readLists, &state.ChannelIDs, &state.Emails, &state.Slack, &state.NotificationChannels)...)
 		}
-
-		if len(nonEmailChannels) > 0 {
-			chList, listDiags := types.ListValueFrom(ctx, types.StringType, nonEmailChannels)
-			resp.Diagnostics.Append(listDiags...)
-			state.ChannelIDs = chList
-		} else {
-			state.ChannelIDs = types.ListNull(types.StringType)
-		}
+	} else {
+		resp.Diagnostics.Append(applyNotificationLists(ctx, notificationLists{}, &state.ChannelIDs, &state.Emails, &state.Slack, &state.NotificationChannels)...)
 	}
 
 	if len(atatusResp.Assertions) > 0 {
@@ -1080,11 +893,8 @@ func (r *ICMPCheckResource) Update(ctx context.Context, req resource.UpdateReque
 	tags, tagDiags := r.getTags(ctx, plan.Tags)
 	resp.Diagnostics.Append(tagDiags...)
 
-	channelSlice, channelDiags := r.getChannelIDs(ctx, plan.ChannelIDs)
-	resp.Diagnostics.Append(channelDiags...)
-
-	emailsSlice, emailDiags := r.getEmails(ctx, plan.Emails)
-	resp.Diagnostics.Append(emailDiags...)
+	notifLists, notifDiags := prepareNotificationLists(ctx, r.fetchNotificationChannels, plan.ChannelIDs, plan.Emails, plan.Slack, plan.NotificationChannels)
+	resp.Diagnostics.Append(notifDiags...)
 
 	assertions, aDiags := r.getAssertions(ctx, plan.Assertions)
 	resp.Diagnostics.Append(aDiags...)
@@ -1093,19 +903,7 @@ func (r *ICMPCheckResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 
-	var apiChannelIDs []string
-	apiChannelIDs = append(apiChannelIDs, channelSlice...)
-
-	if len(emailsSlice) > 0 {
-		emailChannelIDs, err := r.resolveEmailsToChannelIDs(ctx, emailsSlice)
-		if err != nil {
-			resp.Diagnostics.AddError("Email Resolution Error", err.Error())
-			return
-		}
-		apiChannelIDs = append(apiChannelIDs, emailChannelIDs...)
-	}
-
-	allAPIChannelIDs := deduplicateStrings(apiChannelIDs)
+	allAPIChannelIDs := notifLists.AllAPIChannelIDs
 
 	retryCount := int64(0)
 	if !plan.RetryCount.IsNull() && !plan.RetryCount.IsUnknown() {
@@ -1202,21 +1000,7 @@ func (r *ICMPCheckResource) Update(ctx context.Context, req resource.UpdateReque
 		plan.Tags = types.ListNull(types.StringType)
 	}
 
-	if len(channelSlice) > 0 {
-		chList, listDiags := types.ListValueFrom(ctx, types.StringType, channelSlice)
-		resp.Diagnostics.Append(listDiags...)
-		plan.ChannelIDs = chList
-	} else {
-		plan.ChannelIDs = types.ListNull(types.StringType)
-	}
-
-	if len(emailsSlice) > 0 {
-		emList, listDiags := types.ListValueFrom(ctx, types.StringType, emailsSlice)
-		resp.Diagnostics.Append(listDiags...)
-		plan.Emails = emList
-	} else {
-		plan.Emails = types.ListNull(types.StringType)
-	}
+	resp.Diagnostics.Append(applyNotificationLists(ctx, notifLists, &plan.ChannelIDs, &plan.Emails, &plan.Slack, &plan.NotificationChannels)...)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
